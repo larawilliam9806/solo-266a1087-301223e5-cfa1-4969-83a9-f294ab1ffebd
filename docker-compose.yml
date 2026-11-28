@@ -1,0 +1,8 @@
+services:
+  alert-console:
+    build: .
+    image: alert-suppression-console
+    container_name: alert-suppression-console
+    ports:
+      - "8000:8000"
+    restart: unless-stopped

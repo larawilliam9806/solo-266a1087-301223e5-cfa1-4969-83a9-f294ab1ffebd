@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>值班告警抑制台</title>
+<style>
+  :root { --ok:#1a7f37; --fault:#cf222e; --muted:#57606a; --line:#d0d7de; --bg:#f6f8fa; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background: var(--bg); color: #1f2328; }
+  header { background: #24292f; color: #fff; padding: 12px 20px; display: flex;
+           align-items: center; justify-content: space-between; }
+  header h1 { font-size: 18px; margin: 0; }
+  main { max-width: 1100px; margin: 20px auto; padding: 0 16px; display: grid;
+         grid-template-columns: 1fr 1fr; gap: 16px; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+  .card h2 { font-size: 15px; margin: 0 0 12px; }
+  .full { grid-column: 1 / -1; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; }
+  .badge.ok { background: #dafbe1; color: var(--ok); }
+  .badge.fault { background: #ffebe9; color: var(--fault); }
+  .badge.muted { background: #eaeef2; color: var(--muted); }
+  button { cursor: pointer; border: 1px solid var(--line); border-radius: 6px;
+           background: #f6f8fa; padding: 4px 10px; font-size: 13px; }
+  button:hover { background: #eaeef2; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button.danger { background: #cf222e; border-color: #cf222e; color: #fff; }
+  button.small { padding: 2px 8px; font-size: 12px; }
+  input[type=text] { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+                     font-size: 14px; width: 220px; }
+  textarea { width: 100%; height: 140px; font-family: ui-monospace, monospace; font-size: 13px;
+             border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+  .hint { color: var(--muted); font-size: 12px; line-height: 1.6; }
+  .msg { margin-top: 8px; font-size: 13px; padding: 8px 10px; border-radius: 6px; display: none; }
+  .msg.ok { display: block; background: #dafbe1; color: var(--ok); }
+  .msg.err { display: block; background: #ffebe9; color: var(--fault); }
+  .inbox-item { border-bottom: 1px solid var(--line); padding: 8px 4px; font-size: 14px;
+                display: flex; gap: 10px; align-items: baseline; }
+  .inbox-item .time { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .inbox-item .reason { font-size: 12px; }
+  .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+  .dep { font-family: ui-monospace, monospace; font-size: 13px; }
+  .pending-box { border: 1px dashed #bf8700; background: #fff8e6; border-radius: 6px;
+                 padding: 10px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🚨 值班告警抑制台</h1>
+  <button class="danger small" onclick="doReset()">重置全部状态</button>
+</header>
+<main>
+  <!-- 服务状态 -->
+  <section class="card">
+    <h2>服务状态</h2>
+    <div class="row">
+      <input id="svcName" type="text" placeholder="服务名，如 web">
+      <button class="danger" onclick="reportFault()">上报故障</button>
+      <button class="primary" onclick="reportRecovery()">上报恢复</button>
+    </div>
+    <div id="svcMsg" class="msg"></div>
+    <table>
+      <thead><tr><th>服务</th><th>状态</th><th>通知</th><th>操作</th></tr></thead>
+      <tbody id="svcBody"></tbody>
+    </table>
+    <div id="svcEmpty" class="empty">暂无服务，可直接上报故障或提交依赖表。</div>
+  </section>
+
+  <!-- 收件箱 -->
+  <section class="card">
+    <h2>📥 通知收件箱 <button class="small" style="float:right" onclick="clearInbox()">清空</button></h2>
+    <div id="inbox"></div>
+    <div id="inboxEmpty" class="empty">暂无通知。</div>
+  </section>
+
+  <!-- 当前依赖表 -->
+  <section class="card">
+    <h2>当前生效依赖表</h2>
+    <div id="activeTable"></div>
+    <div id="pendingBox"></div>
+  </section>
+
+  <!-- 提交新依赖表 -->
+  <section class="card">
+    <h2>提交新依赖表（先校验，确认后启用）</h2>
+    <textarea id="tableText" placeholder="web -> db
+web -> cache
+db -> disk
+standalone"></textarea>
+    <div class="hint">
+      每行一条：<code>A -&gt; B</code> 表示 A 依赖 B（B 为 A 的上游）；单独一行服务名表示无依赖服务；# 开头为注释。<br>
+      也支持 JSON：<code>{"dependencies": {"A": ["B"]}}</code> 或 <code>{"edges": [["A","B"]]}</code>。<br>
+      校验与待确认期间，告警仍按原表处理；确认启用时按新表和当时故障状态补发通知；表中有环将被拒绝。
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button class="primary" onclick="submitTable()">提交并校验</button>
+    </div>
+    <div id="tableMsg" class="msg"></div>
+  </section>
+</main>
+
+<script>
+const REASONS = {
+  fault: "故障即时通知",
+  upstream_recovered: "上游恢复补发",
+  table_switch: "换表补发",
+};
+
+async function api(path, body) {
+  const resp = await fetch(path, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body || {}),
+  });
+  const data = await resp.json().catch(() => ({}));
+  return {status: resp.status, data};
+}
+
+function showMsg(id, ok, text) {
+  const el = document.getElementById(id);
+  el.className = "msg " + (ok ? "ok" : "err");
+  el.textContent = text;
+}
+
+async function reportFault(service) {
+  service = service || document.getElementById("svcName").value.trim();
+  const {status, data} = await api("/api/fault", {service});
+  if (!data.ok) return showMsg("svcMsg", false, data.error || "上报失败");
+  showMsg("svcMsg", true, data.notified
+    ? `服务 ${service} 无故障上游，已发送通知`
+    : `服务 ${service} 存在故障上游（${data.suppressed_by.join(", ")}），通知已暂缓`);
+  refresh();
+}
+
+async function reportRecovery(service) {
+  service = service || document.getElementById("svcName").value.trim();
+  const {data} = await api("/api/recovery", {service});
+  if (!data.ok) return showMsg("svcMsg", false, data.error || "上报失败");
+  showMsg("svcMsg", true, data.catch_up.length
+    ? `服务 ${service} 已恢复；补发通知：${data.catch_up.join(", ")}`
+    : `服务 ${service} 已恢复`);
+  refresh();
+}
+
+async function submitTable() {
+  const text = document.getElementById("tableText").value;
+  const {data} = await api("/api/table/submit", {text});
+  if (!data.ok) {
+    const cyc = data.cycle ? `（环：${data.cycle.join(" -> ")}）` : "";
+    return showMsg("tableMsg", false, (data.error || "校验失败") + cyc);
+  }
+  showMsg("tableMsg", true, `校验通过：${data.services} 个服务、${data.edges} 条依赖，待确认启用`);
+  refresh();
+}
+
+async function confirmTable() {
+  const {data} = await api("/api/table/confirm");
+  if (!data.ok) {
+    const cyc = data.cycle ? `（环：${data.cycle.join(" -> ")}）` : "";
+    return showMsg("tableMsg", false, (data.error || "启用失败") + cyc);
+  }
+  showMsg("tableMsg", true, data.catch_up.length
+    ? `新表已启用，补发通知：${data.catch_up.join(", ")}`
+    : "新表已启用，无需补发");
+  refresh();
+}
+
+async function discardTable() {
+  await api("/api/table/discard");
+  showMsg("tableMsg", true, "已放弃待确认的依赖表");
+  refresh();
+}
+
+async function clearInbox() { await api("/api/inbox/clear"); refresh(); }
+async function doReset() {
+  if (!confirm("确定要清空全部服务、依赖表和通知吗？")) return;
+  await api("/api/reset"); refresh();
+}
+
+function renderTable(deps) {
+  const names = Object.keys(deps);
+  if (!names.length) return '<div class="empty">（空表：所有服务均无上游）</div>';
+  return names.map(s => {
+    const ups = deps[s];
+    const right = ups.length ? ups.join(", ") : "（无上游）";
+    return `<div class="dep">${s} → ${right}</div>`;
+  }).join("");
+}
+
+async function refresh() {
+  const resp = await fetch("/api/state");
+  const st = await resp.json();
+
+  // 服务列表
+  const body = document.getElementById("svcBody");
+  document.getElementById("svcEmpty").style.display = st.services.length ? "none" : "block";
+  body.innerHTML = st.services.map(s => {
+    const statusBadge = s.status === "fault"
+      ? '<span class="badge fault">故障</span>' : '<span class="badge ok">正常</span>';
+    let notify;
+    if (s.status !== "fault") notify = '<span class="badge muted">—</span>';
+    else if (s.notified) notify = '<span class="badge fault">已通知</span>';
+    else notify = `<span class="badge muted">已暂缓（故障上游：${(s.suppressed_by || []).join(", ") || "?"}）</span>`;
+    const btn = s.status === "fault"
+      ? `<button class="small primary" onclick="reportRecovery('${s.name}')">恢复</button>`
+      : `<button class="small danger" onclick="reportFault('${s.name}')">故障</button>`;
+    return `<tr><td class="dep">${s.name}</td><td>${statusBadge}</td><td>${notify}</td><td>${btn}</td></tr>`;
+  }).join("");
+
+  // 收件箱
+  document.getElementById("inboxEmpty").style.display = st.inbox.length ? "none" : "block";
+  document.getElementById("inbox").innerHTML = st.inbox.map(n => {
+    const t = new Date(n.ts * 1000).toLocaleTimeString();
+    return `<div class="inbox-item"><span class="time">${t}</span>
+      <strong class="dep">${n.service}</strong>
+      <span>${n.message}</span>
+      <span class="reason badge muted">${REASONS[n.reason] || n.reason}</span></div>`;
+  }).join("");
+
+  // 依赖表
+  document.getElementById("activeTable").innerHTML = renderTable(st.active_table);
+  const pb = document.getElementById("pendingBox");
+  if (st.pending_table) {
+    pb.innerHTML = `<div class="pending-box">
+      <strong>⏳ 待确认的新依赖表</strong>（确认前告警仍按上表处理）
+      ${renderTable(st.pending_table)}
+      <div class="row" style="margin-top:8px">
+        <button class="primary small" onclick="confirmTable()">确认启用</button>
+        <button class="small" onclick="discardTable()">放弃</button>
+      </div></div>`;
+  } else {
+    pb.innerHTML = "";
+  }
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
