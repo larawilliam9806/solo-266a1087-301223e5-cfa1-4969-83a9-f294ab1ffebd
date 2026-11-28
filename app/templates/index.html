@@ -47,6 +47,24 @@
   .dep { font-family: ui-monospace, monospace; font-size: 13px; }
   .pending-box { border: 1px dashed #bf8700; background: #fff8e6; border-radius: 6px;
                  padding: 10px; margin-top: 10px; }
+  select { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+           font-size: 14px; min-width: 220px; }
+  .episode { border: 1px solid var(--line); border-radius: 8px; margin: 10px 0; overflow: hidden; }
+  .episode-head { background: #f6f8fa; padding: 8px 12px; display: flex; gap: 10px;
+                  align-items: center; flex-wrap: wrap; font-size: 14px; }
+  .episode-body { padding: 8px 12px; }
+  .tl { border-left: 2px solid var(--line); margin-left: 8px; padding-left: 14px; }
+  .tl-item { position: relative; padding: 6px 0; font-size: 13px; }
+  .tl-item::before { content: ""; position: absolute; left: -21px; top: 12px;
+                     width: 8px; height: 8px; border-radius: 50%; background: #8c959f; }
+  .tl-item.trigger::before { background: #cf222e; }
+  .badge.trigger { background: #ffebe9; color: var(--fault); font-weight: 600; }
+  .badge.missing { background: #fff8e6; color: #9a6700; border: 1px solid #d4a72c; }
+  .ups { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); }
+  .arrow { color: var(--muted); margin: 0 4px; }
+  .meta { color: var(--muted); font-size: 12px; }
+  .hist-table td, .hist-table th { font-size: 13px; }
+  .hist-table .trigger-cell { color: var(--fault); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -102,6 +120,25 @@ standalone"></textarea>
     </div>
     <div id="tableMsg" class="msg"></div>
   </section>
+
+  <!-- 交班回查 -->
+  <section class="card full">
+    <h2>🔎 交班回查 <span class="meta" id="histWindow"></span></h2>
+    <div class="row">
+      <label class="meta">按服务选一轮故障：</label>
+      <select id="histService" onchange="loadHistory()"></select>
+      <button class="small" onclick="loadHistory()">刷新回查</button>
+      <span class="hint" style="margin:0">查询以受理时刻的记录为准；回查期间不影响上报与换表，清空收件箱后仍可查。</span>
+    </div>
+    <div id="episodes"></div>
+    <h2 style="margin-top:18px">最近故障 / 恢复 / 换表上报</h2>
+    <table class="hist-table">
+      <thead><tr><th>#</th><th>时间</th><th>操作</th><th>服务</th><th>当时表版本</th>
+        <th>故障上游 / 补发</th><th>实际触发通知</th></tr></thead>
+      <tbody id="histBody"></tbody>
+    </table>
+    <div id="histEmpty" class="empty">暂无历史操作。</div>
+  </section>
 </main>
 
 <script>
@@ -110,6 +147,21 @@ const REASONS = {
   upstream_recovered: "上游恢复补发",
   table_switch: "换表补发",
 };
+
+const OP_LABELS = {
+  fault: "故障上报",
+  recovery: "恢复上报",
+  table_switch: "依赖表启用",
+};
+
+function fmtTime(ts) {
+  return new Date(ts * 1000).toLocaleTimeString();
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => (
+    {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+}
 
 async function api(path, body) {
   const resp = await fetch(path, {
@@ -192,6 +244,109 @@ function renderTable(deps) {
   }).join("");
 }
 
+function upsCell(before, after) {
+  const b = before.length ? before.join(", ") : "无";
+  const a = after.length ? after.join(", ") : "无";
+  return `<span class="ups">${esc(b)}</span><span class="arrow">→</span><span class="ups">${esc(a)}</span>`;
+}
+
+function renderEpisode(ep) {
+  const headBadges = [];
+  if (ep.missing_beginning) {
+    headBadges.push('<span class="badge missing">开头缺失：故障早于留存记录</span>');
+  }
+  if (ep.missing_beginning) {
+    headBadges.push(`<span class="badge muted">首条记录处理前${ep.notified_before_first_record ? "已" : "未"}通知</span>`);
+  }
+  headBadges.push(ep.recovered
+    ? '<span class="badge ok">已恢复</span>'
+    : '<span class="badge fault">仍在故障</span>');
+  if (ep.trigger_seq != null) {
+    headBadges.push(`<span class="badge trigger">实际触发通知：操作 #${ep.trigger_seq}（通知ID ${ep.trigger_notification_id}）</span>`);
+  } else {
+    headBadges.push('<span class="badge muted">始终未触发通知</span>');
+  }
+  const start = ep.start_ts != null ? fmtTime(ep.start_ts) : "窗口之前";
+  const end = ep.end_ts != null ? fmtTime(ep.end_ts) : "—";
+  const head = `<div class="episode-head"><strong class="dep">${esc(ep.service)}</strong>
+    <span class="meta">起：${start} ｜ 止：${end}</span>${headBadges.join("")}</div>`;
+
+  const items = ep.timeline.map(t => {
+    const trigger = t.triggered
+      ? `<span class="badge trigger">实际触发通知 #${t.notification_id}</span>`
+      : (t.notified ? '<span class="badge muted">已通知（此前）</span>'
+                    : '<span class="badge muted">通知暂缓</span>');
+    const detail = t.op === "fault"
+      ? `本服务故障上报，处理前故障上游：${t.stored_fault_upstreams.length ? esc(t.stored_fault_upstreams.join(", ")) : "无"}`
+      : (t.op === "recovery"
+          ? `本服务恢复上报`
+          : `依赖表启用（版本 ${t.table_version}）`);
+    const actor = t.actor_service ? ` · 操作服务：${esc(t.actor_service)}` : "";
+    return `<div class="tl-item ${t.triggered ? "trigger" : ""}">
+      <div><span class="meta">#${t.seq} ${fmtTime(t.ts)}</span>
+        <strong>${OP_LABELS[t.op] || t.op}</strong>${actor} ${trigger}</div>
+      <div class="meta">${detail}</div>
+      <div class="meta">发出通知前的故障上游（处理前 → 处理后）：${upsCell(t.upstreams_before, t.upstreams_after)}</div>
+    </div>`;
+  }).join("");
+  return `<div class="episode">${head}<div class="episode-body"><div class="tl">${
+    items || '<div class="empty">窗口内没有可解释的相关操作。</div>'}</div></div></div>`;
+}
+
+async function loadHistory() {
+  const select = document.getElementById("histService");
+  const service = select.value || "";
+  const url = "/api/history" + (service ? "?service=" + encodeURIComponent(service) : "");
+  const resp = await fetch(url);
+  const data = await resp.json();
+
+  // 服务下拉框（保留当前选择）
+  const current = select.value;
+  select.innerHTML = '<option value="">（仅看最近操作）</option>' +
+    data.services.map(s => `<option ${s === current ? "selected" : ""}>${esc(s)}</option>`).join("");
+
+  document.getElementById("histWindow").textContent =
+    `（留存最近 ${data.retained}/${data.limit} 次成功操作，记录区间 #${
+      data.window.first_seq ?? "—"} ~ #${data.window.last_seq ?? "—"}）`;
+
+  // episode
+  const box = document.getElementById("episodes");
+  if (service) {
+    if (!data.episodes.length) {
+      box.innerHTML = '<div class="empty">该服务在留存记录内没有故障 episode。</div>';
+    } else {
+      box.innerHTML = data.episodes.map(renderEpisode).join("");
+    }
+  } else {
+    box.innerHTML = '<div class="empty">请选择一个服务查看其故障轮次（episode）。</div>';
+  }
+
+  // 最近操作表
+  document.getElementById("histEmpty").style.display = data.recent.length ? "none" : "block";
+  document.getElementById("histBody").innerHTML = data.recent.map(r => {
+    let detail = "";
+    let triggerCell = "";
+    if (r.op === "fault") {
+      detail = r.fault_upstreams.length ? "故障上游：" + r.fault_upstreams.map(esc).join(", ") : "无故障上游";
+      triggerCell = r.notification_id != null
+        ? `<span class="trigger-cell">是（通知ID ${r.notification_id}）</span>`
+        : '<span class="meta">否（暂缓）</span>';
+    } else {
+      detail = r.notifications.length
+        ? "补发：" + r.notifications.map(n => `${esc(n.service)}#${n.notification_id}`).join(", ")
+        : "无补发";
+      triggerCell = r.notifications.length
+        ? `<span class="trigger-cell">是（${r.notifications.length} 条）</span>`
+        : '<span class="meta">否</span>';
+    }
+    const svc = r.service != null ? esc(r.service)
+      : `<span class="meta">全表 → v${r.table_version}</span>`;
+    return `<tr><td>${r.seq}</td><td>${fmtTime(r.ts)}</td>
+      <td>${OP_LABELS[r.op] || r.op}</td><td class="dep">${svc}</td>
+      <td>v${r.table_version}</td><td>${detail}</td><td>${triggerCell}</td></tr>`;
+  }).join("");
+}
+
 async function refresh() {
   const resp = await fetch("/api/state");
   const st = await resp.json();
@@ -239,7 +394,9 @@ async function refresh() {
 }
 
 refresh();
+loadHistory();
 setInterval(refresh, 2000);
+setInterval(loadHistory, 5000);
 </script>
 </body>
 </html>

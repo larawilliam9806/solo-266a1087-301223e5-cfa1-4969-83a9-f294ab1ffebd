@@ -64,6 +64,13 @@ def clear_inbox():
     return jsonify(_center().clear_inbox())
 
 
+@bp.get("/api/history")
+def history():
+    """交班回查：以受理时的快照为准，可按 ?service=xxx 查某服务的故障 episode。"""
+    service = request.args.get("service")
+    return jsonify(_center().query_history(service))
+
+
 @bp.post("/api/reset")
 def reset():
     _center().reset()
